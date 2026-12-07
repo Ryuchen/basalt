@@ -1,6 +1,7 @@
 // src/models/qwen4exp/decode/dflash2.cpp - see the header.
 #include "basalt/models/qwen4exp/decode/dflash2.hpp"
 
+#include "basalt/core/diag.hpp"
 #include "basalt/core/loader.hpp"
 #include "basalt/core/on_device.hpp"
 #include "basalt/kernels/dense_ops.hpp"
@@ -20,6 +21,7 @@
 #include <chrono>
 #include <climits>
 #include <cstring>
+#include <fstream>
 #include <optional>
 #include <vector>
 
@@ -158,7 +160,26 @@ bool Dflash2Drafter::load(const FileRange& section, const FileRange& vocab, cons
     const int NT = (int) c_.targets.size();
     // the section's bytes, as they are, to the device
     std::vector<uint8_t> host((size_t) section.bytes);
-    if (!read_range_at(section, 0, host.data(), section.bytes, err)) return false;
+    const std::string& sec_override = basalt::core::diagnostics().exp_df2_section;
+    if (!sec_override.empty()) {
+        std::ifstream sf(sec_override, std::ios::binary | std::ios::ate);
+        if (!sf) { err = "dflash2: cannot open override section " + sec_override; return false; }
+        const auto sz = sf.tellg();
+        if (sz != (std::streamoff) section.bytes) {
+            err = "dflash2: override section size mismatch (" + std::to_string((long long) sz) + " vs " +
+                  std::to_string((long long) section.bytes) + ")";
+            return false;
+        }
+        sf.seekg(0, std::ios::beg);
+        if (!sf.read((char*) host.data(), (std::streamsize) section.bytes)) {
+            err = "dflash2: failed reading override section " + sec_override;
+            return false;
+        }
+        basalt::log::info("basalt dflash2", "loaded override section from %s (%llu bytes)", sec_override.c_str(),
+                          (unsigned long long) section.bytes);
+    } else if (!read_range_at(section, 0, host.data(), section.bytes, err)) {
+        return false;
+    }
     bool ok = true;
     w_ = (uint8_t*) dev(section.bytes, ok);
     if (!ok || cudaMemcpy(w_, host.data(), section.bytes, cudaMemcpyHostToDevice) != cudaSuccess) {

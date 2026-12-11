@@ -229,7 +229,13 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
     const uint64_t C = (uint64_t) g.ssm_conv_channels, ZV = (uint64_t) g.ssm_value_dim, HV = (uint64_t) g.ssm_v_heads;
     const uint64_t NH = (uint64_t) g.n_head, HD = (uint64_t) g.head_dim, NKV = (uint64_t) g.n_head_kv;
     const uint64_t IQ = (uint64_t) g.idx_q_heads, ID = (uint64_t) g.idx_key_dim;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers(), nQ = (uint64_t) g.n_qsa_layers();
+    const int64_t lb = ss.layer_lo, le = ss.layer_hi;
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() + loop_extra_gdn(g, ss.loop, lb, le));
+    const uint64_t nQ = (uint64_t) (g.n_qsa_layers() + loop_extra_qsa(g, ss.loop, lb, le));
+    const bool looping = loop_runs(ss.loop, lb, le);
+    const uint64_t LT = looping ? T : 0;
+    const int rank = looping ? ss.loop->max_rank() : 0;
+    const auto lsf = basalt::kernels::loop_scratch_floats((int64_t) LT, (int64_t) HC, (int64_t) N, rank);
     const uint64_t HS = (uint64_t) basalt::kernels::NG_HIST * basalt::kernels::ple_hc_dim();
     const uint64_t TS = (uint64_t) (s.idx_block - 1) * ID;
     const int max_in = (int) std::max<uint64_t>(std::max<uint64_t>(std::max<uint64_t>(N, ZV), NH * HD),
@@ -299,6 +305,12 @@ uint64_t Verifier::carve(uint8_t* base, const ModelGeometry& g, const SessionSta
         if (need_v8)
             v8_descs_ = b.take<basalt::kernels::Exl3ExpertDesc>((uint64_t) g.n_layers * (uint64_t) g.n_expert);
     }
+    R_anchor_ = b.take<float>(LT * HC * N); R_mprev_ = b.take<float>(LT * HC * N);
+    float* const sc = b.take<float>(lsf.total());
+    loop_sc_ = sc != nullptr ? basalt::kernels::loop_scratch_at(sc, (int64_t) LT, (int64_t) HC, (int64_t) N, rank)
+                             : basalt::kernels::LoopScratch{};
+    ab_ = b.take<float>(LT * 2 * HV);
+    lora_tmp_ = b.take<float>(LT * kLoopTargets * (uint64_t) rank);
     return b.used;
 }
 
@@ -378,9 +390,16 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (wo == nullptr) { err = "verify: output.weight is missing"; return false; }
     size_window(wo->ne1, g, ss, max_t);
 
+    lp_ = ss.loop;
+    loop_ = loop_runs(lp_, lb_, le_);
+    steps_ = loop_steps(g, lp_, lb_, le_);
+    step_layer_.clear();
+    for (const LoopStep& st : steps_) step_layer_.push_back(st.layer);
+    lora_rank_ = loop_ ? lp_->max_rank() : 0;
+
     const uint64_t T = (uint64_t) max_t, N = (uint64_t) g.n_embd, K = (uint64_t) ss.k;
     const uint64_t NH = (uint64_t) g.n_head, NKV = (uint64_t) g.n_head_kv, IQ = (uint64_t) g.idx_q_heads;
-    const uint64_t nG = (uint64_t) g.n_gdn_layers();
+    const uint64_t nG = (uint64_t) (g.n_gdn_layers() + loop_extra_gdn(g, lp_, lb_, le_));
 
     // ---- mapped staging
     bool ok = mapped(T * 4, (void**) &h_tok_, (void**) &m_tok_) &&
